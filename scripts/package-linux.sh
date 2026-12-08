@@ -58,15 +58,21 @@ build_loader() {
    arch=$1
    need cargo cargo-zigbuild zig clang
    export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-$repo/target/zig-cache}
-   host=$(uname -m)
-   if [ "$arch" != "$host" ]; then
-      # sunhook-sys compiles its C with clang by name, which has no headers
-      # for another architecture; zig ships glibc's.
-      libc=$(zig env | sed -n 's/.*"lib_dir": *"\([^"]*\)".*/\1/p')/libc/include
-      [ -d "$libc" ] || libc=$(zig env | sed -n 's/^ *\.lib_dir = "\([^"]*\)".*/\1/p')/libc/include
-      flags="-isystem $libc/$arch-linux-gnu -isystem $libc/generic-glibc -isystem $libc/$arch-linux-any -isystem $libc/any-linux-any"
-      eval "export CFLAGS_${arch}_unknown_linux_gnu=\"\$flags\""
-   fi
+   # sunhook-sys compiles its C with clang by name, which would read this
+   # machine's glibc headers: 2.38's redirect sscanf to __isoc23_sscanf and
+   # declare strlcpy, neither of which 2.35 has. zig ships 2.35's headers, and
+   # crates/hook defines the strlcpy the recorder calls.
+   libc=$(zig env | sed -n 's/.*"lib_dir": *"\([^"]*\)".*/\1/p; s/^ *\.lib_dir = "\([^"]*\)".*/\1/p')/libc/include
+   [ -d "$libc/generic-glibc" ] || { echo "no glibc headers under $libc" >&2; exit 1; }
+   decl=$repo/target/glibc-2.35-strlcpy.h
+   mkdir -p "$repo/target"
+   printf '#include <stddef.h>\nsize_t strlcpy(char *, const char *, size_t);\n' >"$decl"
+   # zig 0.15 and later name the x86-64 headers by family.
+   case $arch in x86_64) family=x86 ;; *) family=$arch ;; esac
+   [ -d "$libc/$arch-linux-gnu" ] && family=$arch
+   flags="-D__GLIBC_MINOR__=35 -isystem $libc/$family-linux-gnu -isystem $libc/generic-glibc"
+   flags="$flags -isystem $libc/$family-linux-any -isystem $libc/any-linux-any -include $decl"
+   eval "export CFLAGS_${arch}_unknown_linux_gnu=\"\$flags\""
    (cd "$repo" && cargo zigbuild --locked --release --target "$arch-unknown-linux-gnu.2.35" -p phoenix-loader >&2)
    echo "$repo/target/$arch-unknown-linux-gnu/release/libphoenix.so"
 }
@@ -82,7 +88,7 @@ for arch in $archs; do
    for spec in $loaders; do
       [ "${spec%%=*}" = "$arch" ] && so=${spec#*=}
    done
-   [ -n "$so" ] || so=$(build_loader "$arch")
+   [ -n "$so" ] || so=$(build_loader "$arch") || exit 1
    [ -f "$so" ] || { echo "no loader at $so" >&2; exit 1; }
 
    # The launcher refuses a loader built for another machine, and ld.so would
@@ -96,6 +102,11 @@ for arch in $archs; do
       GLIBC_2.[0-9] | GLIBC_2.[0-2][0-9] | GLIBC_2.3[0-5] | '') ;;
       *) echo "$so needs $glibc, newer than the 2.35 Discord's AppImage runs on" >&2; exit 1 ;;
    esac
+   # ld.so binds every import at load (BIND_NOW), so one glibc lacks kills
+   # Discord before main. Versioned imports were checked above; an unversioned
+   # strong one comes from headers newer than 2.35.
+   missing=$(readelf --dyn-syms -W "$so" | awk '$7 == "UND" && $5 == "GLOBAL" && $8 != "" && $8 !~ /@/ { print $8 }')
+   [ -z "$missing" ] || { echo "$so imports $(echo $missing) without a glibc version" >&2; exit 1; }
    loader_version=$(grep -ao 'phoenix-version:[A-Za-z0-9._-]*;' "$so" | head -n 1 | sed 's/^phoenix-version://; s/;$//')
    [ -n "$loader_version" ] || { echo "$so has no phoenix-version marker" >&2; exit 1; }
 
