@@ -66,7 +66,8 @@ build_loader() {
    [ -d "$libc/generic-glibc" ] || { echo "no glibc headers under $libc" >&2; exit 1; }
    decl=$repo/target/glibc-2.35-strlcpy.h
    mkdir -p "$repo/target"
-   printf '#include <stddef.h>\nsize_t strlcpy(char *, const char *, size_t);\n' >"$decl"
+   # -include reaches sunhook's .S glue too, which can't parse C.
+   printf '#ifndef __ASSEMBLER__\n#include <stddef.h>\nsize_t strlcpy(char *, const char *, size_t);\n#endif\n' >"$decl"
    # zig 0.15 and later name the x86-64 headers by family.
    case $arch in x86_64) family=x86 ;; *) family=$arch ;; esac
    [ -d "$libc/$arch-linux-gnu" ] && family=$arch
